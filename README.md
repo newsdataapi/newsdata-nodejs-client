@@ -89,7 +89,7 @@ filters into two:
 | `full_content` | `content` |
 | `removeduplicate`, `excludefield` | `remove_duplicate`, `exclude_field` |
 
-`coin` and `market_id` keep their names. v2 also accepts `raw_query` on every
+`coin` and `market_id` keep their names. v2 also accepts `rawQuery` on every
 endpoint, `sources` included.
 
 v2 responses carry `total_results` and `next_page` where v1 carries
@@ -153,7 +153,8 @@ await client.latestApi({ rawQuery: 'q=bitcoin&country=us&language=en' });
 ```
 
 `rawQuery` is mutually exclusive with all other parameters and is validated
-against the endpoint's allowed keys.
+against the endpoint's allowed keys; for the v1 count endpoints it must also
+carry `from_date` and `to_date`.
 
 ## Real-time news (WebSocket)
 
@@ -200,7 +201,8 @@ for await (const response of ws.stream(registrationId)) {
 ```
 
 Break out of the loop to stop; the connection closes either way. `ws.close()`
-ends an in-flight stream from outside the loop.
+ends an in-flight stream from outside the loop — at once, even while it is
+waiting to reconnect.
 
 Transient drops (network errors, server restarts, abnormal closes) are
 reconnected automatically with a capped exponential backoff. Pass
@@ -209,12 +211,17 @@ rejection — bad API key or unknown
 `registration_id`, exhausted API credits, or too many simultaneous devices — throws
 `NewsdataWebSocketAuthError` and is **not** retried.
 
-The server always accepts the handshake and then closes with code **1008** when
-the connection is refused, carrying one of three reasons: `invalid credentials
-or registration not found`, `api limit reached`, or `device limit reached` (more
-than 5 devices on one `registration_id`). Every other close code — including
-`1013` (`send timeout`, meaning the client read too slowly) — is transient and
-reconnects.
+When it refuses a connection, the server accepts the handshake, sends one error
+response — `{"status":"error","results":{"message":"…","code":"…"}}` — and
+closes. The stream never yields that response: it becomes the thrown error,
+whose `message` is the server's explanation, `code` its error code and
+`responseBody` the whole response. Close code **1008** is permanent; its reason
+is the bare code: `Unauthorized` or `InvalidRequest` (bad key or unknown
+`registration_id`), `ApiLimitExceeded` or `ApiKeyLimitExceeded` (credits used
+up), `DeviceLimitExceeded` (more than 5 devices on one `registration_id`).
+Every other close code — `1011` (server error) and `1013` (the client read too
+slowly) included — is transient and reconnects; with `reconnect: false` it
+throws `NewsdataWebSocketError` carrying the server's message.
 
 **Each delivered article consumes 1 API credit per connected device.**
 
@@ -231,7 +238,7 @@ try {
     // ...
   }
 } catch (err) {
-  if (err instanceof NewsdataWebSocketAuthError) console.error('rejected:', err.message);
+  if (err instanceof NewsdataWebSocketAuthError) console.error(`rejected (${err.code}):`, err.message);
   else if (err instanceof NewsdataWebSocketError) console.error('stream error:', err.message);
   else throw err;
 }
@@ -254,16 +261,18 @@ const ws = new NewsDataApiWebSocket(client, {
 > v22. On older runtimes pass your own implementation, e.g.
 > `new NewsDataApiWebSocket(client, { WebSocket: require('ws') })`.
 >
-> Node's global `WebSocket` does not expose the handshake HTTP status. When a
-> connection fails before it opens, the client probes the same URL over HTTP to
-> tell a permanent rejection (401 / 403) from a transient failure.
+> Node's global `WebSocket` does not expose the handshake HTTP status, so a
+> handshake that fails before the connection opens — a proxy answering 401 or
+> 403, say — shows up as close code 1006 and is retried as a transient failure.
 
 Runnable example: [`examples/websocket.js`](examples/websocket.js).
 
 ## Client-side validation
 
-Before any request is sent, parameters are validated and normalized. A
-`NewsdataValidationError` is thrown (without spending API quota) when:
+Before any request is sent, parameters are validated and normalized. The
+returned promise rejects with a `NewsdataValidationError` (without spending API
+quota; with `paginate: true` the first iteration throws it — a client method
+never throws synchronously) when:
 
 - a parameter is not accepted by that endpoint;
 - mutually-exclusive parameters are set together — `q`/`qInTitle`/`qInMeta`,
@@ -339,9 +348,12 @@ const client = new NewsDataApiClient(apiKey, {
 0.3.0 it included the version (`https://newsdata.io/api/1/`), so drop the
 trailing `/1/` if you override it.
 
-Retries cover network errors, HTTP 429, and 5xx. 429 honors the `Retry-After`
-header (integer seconds or HTTP-date); otherwise backoff is exponential. Auth
-and other 4xx errors are never retried.
+Retries cover network errors, HTTP 429, and 5xx. `timeout` covers the whole
+request, reading the response body included. A 429 waits for its `Retry-After`
+(integer seconds or HTTP-date) plus one second; without the header, backoff is
+exponential. When `Retry-After` is longer than `retryBackoffMax`, the call
+rejects at once with `NewsdataRateLimitError` and `retryAfter` set (seconds),
+leaving the wait to you. Auth and other 4xx errors are never retried.
 
 A 429 that waiting cannot fix is never retried.
 `NewsdataApiLimitExceededError` means the account's whole credit pool is

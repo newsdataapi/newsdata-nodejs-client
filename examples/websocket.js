@@ -64,8 +64,10 @@ try {
     }
   }
 } catch (err) {
+  // A refusal is never yielded as news: the server's explanation arrives
+  // here, with its code (Unauthorized, ApiLimitExceeded, DeviceLimitExceeded, …).
   if (err instanceof NewsdataWebSocketAuthError) {
-    console.error(`rejected: ${err.message}`);
+    console.error(`rejected (${err.code}): ${err.message}`);
     process.exit(1);
   }
   throw err;

@@ -19,8 +19,6 @@ import {
 } from './errors.js';
 import { redactApiKey } from './client.js';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
 /**
  * NewsData.io real-time WebSocket service.
  *
@@ -41,10 +39,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  * Transient drops are reconnected automatically with a capped exponential
  * backoff; pass `reconnect: false` to stop on the first disconnect. A
  * permanent rejection throws `NewsdataWebSocketAuthError` and is never
- * retried.
+ * retried. The error response the server sends with a refusal is never
+ * yielded: it becomes the thrown error's message, `code` and `responseBody`.
  *
  * Break out of the loop (or call `close()`) to stop; the connection is closed
- * either way.
+ * either way, and `close()` also cuts short a pending reconnect wait.
  */
 export class NewsDataApiWebSocket {
   #client;
@@ -64,6 +63,9 @@ export class NewsDataApiWebSocket {
   #socket = null;
 
   #closed = false;
+
+  /** Ends the pending reconnect wait early; set while one is running. */
+  #wake = null;
 
   /**
    * @param {import('./client.js').NewsDataApiClient} client
@@ -150,26 +152,41 @@ export class NewsDataApiWebSocket {
 
     try {
       while (!this.#closed) {
-        const session = this.#connect(url, logUrl);
+        // The error response the server sends right before it closes a
+        // refused connection. Never yielded: raised with that close instead.
+        let errorResponse = null;
+        let refusedDelay = delay;
+        const session = this.#connect(url, logUrl, () => {
+          // reset after a successful connect, unless the server refuses it
+          refusedDelay = delay;
+          delay = this.#reconnectDelay;
+        });
 
         try {
           for await (const message of session) {
-            delay = this.#reconnectDelay; // reset after a successful connect
             let response;
             try {
               response = JSON.parse(message);
             } catch {
               continue; // skip malformed frames
             }
-            if (response && typeof response === 'object' && !Array.isArray(response)) {
-              yield response;
+            if (!response || typeof response !== 'object' || Array.isArray(response)) {
+              continue;
             }
+            if (response.status === 'error') {
+              // sent right before the server closes the connection: raise it
+              // with that close, and keep backing off
+              errorResponse = response;
+              delay = refusedDelay;
+              continue;
+            }
+            yield response;
           }
         } catch (err) {
           if (this.#closed) return;
-          const permanent = this.#permanentAuthError(err);
+          const permanent = this.#permanentAuthError(err, errorResponse);
           if (permanent) throw permanent;
-          if (!this.#reconnect) throw toTransientError(err);
+          if (!this.#reconnect) throw toTransientError(err, errorResponse);
           this.#client.logForWebSocket(
             'warn',
             `connection to ${logUrl} failed (${err.message}); reconnecting in ${delay}ms`,
@@ -179,7 +196,7 @@ export class NewsDataApiWebSocket {
         if (this.#closed) return;
         // A clean close with reconnect disabled ends the stream.
         if (!this.#reconnect) return;
-        await sleep(delay);
+        await this.#wait(delay);
         delay = this.#nextDelay(delay);
       }
     } finally {
@@ -187,11 +204,25 @@ export class NewsDataApiWebSocket {
     }
   }
 
+  /** Sleep `ms` before a reconnect; `close()` ends the wait at once. */
+  #wait(ms) {
+    return new Promise((resolve) => {
+      const wake = () => {
+        clearTimeout(timer);
+        if (this.#wake === wake) this.#wake = null;
+        resolve();
+      };
+      const timer = setTimeout(wake, ms);
+      this.#wake = wake;
+    });
+  }
+
   /**
    * Bridge one WebSocket connection's events into an async iterable of raw
-   * message payloads. Throws a `WsClosed` when the socket drops.
+   * message payloads. Throws a `WsClosed` when the socket drops. `onOpen`
+   * runs when the handshake completes.
    */
-  #connect(url, logUrl) {
+  #connect(url, logUrl, onOpen) {
     const socket = new this.#WebSocketImpl(url);
     this.#socket = socket;
 
@@ -227,6 +258,7 @@ export class NewsDataApiWebSocket {
     socket.addEventListener('open', () => {
       if (openTimer) clearTimeout(openTimer);
       this.#client.logForWebSocket('info', `connected to ${logUrl}`);
+      onOpen();
     });
 
     socket.addEventListener('message', (event) => {
@@ -247,7 +279,7 @@ export class NewsDataApiWebSocket {
       if (code === 1000) {
         done = true; // normal closure
       } else {
-        failure = new WsClosed(reason || `connection closed (${code})`, code, true);
+        failure = new WsClosed(reason || `connection closed (${code})`, code, true, reason);
       }
       settle();
     });
@@ -277,26 +309,39 @@ export class NewsDataApiWebSocket {
   /**
    * Decide whether a failure is a permanent rejection.
    *
-   * The server always accepts the handshake and then closes with code 1008
-   * on a permanent failure — bad apikey or unknown registration_id
-   * ("invalid credentials or registration not found"), exhausted credits
-   * ("api limit reached"), or too many simultaneous devices for the same
-   * registration_id ("device limit reached"). Every other close code,
-   * including 1013 ("send timeout", the client read too slowly), is
-   * transient and reconnects.
+   * On a refusal the server accepts the handshake, sends one error response
+   * ({"status":"error","results":{"message":...,"code":...}}) and closes.
+   * Close 1008 is permanent: bad apikey or unknown registration_id
+   * (Unauthorized, InvalidRequest), exhausted credits (ApiLimitExceeded,
+   * ApiKeyLimitExceeded), or too many devices on one registration_id
+   * (DeviceLimitExceeded); the close reason is that bare code. Every other
+   * close code — 1011 (server error), 1013 (the client read too slowly) — is
+   * transient and reconnects. A handshake that fails before the socket opens
+   * (e.g. a proxy answering 401 / 403) surfaces as close 1006: Node's global
+   * WebSocket does not expose the HTTP status, so it is retried as transient.
    *
+   * @param {Error} err
+   * @param {object|null} errorResponse The error response received before the close.
    * @returns {NewsdataWebSocketAuthError|null}
    */
-  #permanentAuthError(err) {
+  #permanentAuthError(err, errorResponse) {
     if (err instanceof WsClosed && err.code === WS_POLICY_VIOLATION) {
-      return new NewsdataWebSocketAuthError(err.message || 'connection rejected', err);
+      return new NewsdataWebSocketAuthError(
+        frameMessage(errorResponse) ?? (err.reason || 'connection rejected'),
+        err,
+        { responseBody: errorResponse, code: frameCode(errorResponse) ?? (err.reason || null) },
+      );
     }
     return null;
   }
 
-  /** Close the active connection, ending any in-flight `stream()`. */
+  /**
+   * Close the active connection, ending any in-flight `stream()` — at once,
+   * even while it waits to reconnect.
+   */
   close() {
     this.#closed = true;
+    if (this.#wake) this.#wake();
     if (this.#socket) {
       try { this.#socket.close(); } catch { /* already closing */ }
       this.#socket = null;
@@ -304,18 +349,44 @@ export class NewsDataApiWebSocket {
   }
 }
 
-/** Internal marker for a dropped connection, carrying the close code. */
+/** Internal marker for a dropped connection, carrying the close code and reason. */
 class WsClosed extends Error {
-  constructor(message, code, wasOpen) {
+  constructor(message, code, wasOpen, reason = '') {
     super(message);
     this.name = 'WsClosed';
     this.code = code;
     this.wasOpen = wasOpen;
+    this.reason = reason;
   }
 }
 
-/** Wrap a transient failure, used only when reconnect is disabled. */
-function toTransientError(err) {
+/** The human-readable message in a server error response, if any. */
+function frameMessage(errorResponse) {
+  const results = errorResponse?.results;
+  if (typeof results === 'string' && results !== '') return results;
+  const message = results && typeof results === 'object' ? results.message : undefined;
+  return typeof message === 'string' && message !== '' ? message : null;
+}
+
+/** The error code in a server error response (e.g. "Unauthorized"), if any. */
+function frameCode(errorResponse) {
+  const results = errorResponse?.results;
+  const code = results && typeof results === 'object' ? results.code : undefined;
+  return typeof code === 'string' && code !== '' ? code : null;
+}
+
+/**
+ * Wrap a transient failure, used only when reconnect is disabled. An error
+ * response received before the close supplies the message.
+ */
+function toTransientError(err, errorResponse = null) {
+  if (errorResponse !== null) {
+    return new NewsdataWebSocketError(
+      frameMessage(errorResponse) ?? 'connection closed',
+      err,
+      { responseBody: errorResponse, code: frameCode(errorResponse) },
+    );
+  }
   if (err instanceof WsClosed) {
     return new NewsdataWebSocketError(err.code === null ? err.message : 'connection closed', err);
   }
