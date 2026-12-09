@@ -7,7 +7,10 @@ export interface EndpointParams {
   [key: string]: ParamValue | undefined;
   /** Pass a raw query string or full URL verbatim; exclusive with all others. */
   rawQuery?: string;
-  /** Follow nextPage / next_page cursors and resolve to one merged response. */
+  /**
+   * Follow next_page (v2) / nextPage (v1) cursors and resolve to one merged
+   * response.
+   */
   scroll?: boolean;
   /** Return an async iterator that yields one response per page. */
   paginate?: boolean;
@@ -95,6 +98,11 @@ export class NewsDataApiClient {
   marketCountApi(params: PaginateParams): PageGenerator;
   marketCountApi(params?: SingleParams): Promise<NewsdataResponse>;
   marketCountApi(params?: EndpointParams): EndpointResult;
+  /**
+   * List available news sources. GET /1/sources
+   * Single-page endpoint: scroll and paginate are not supported and reject
+   * with NewsdataValidationError.
+   */
   sourcesApi(params?: EndpointParams): Promise<NewsdataResponse>;
 
   /**
@@ -120,11 +128,18 @@ export class NewsDataApiClient {
   countCrypto(params: PaginateParams): PageGenerator;
   countCrypto(params?: SingleParams): Promise<NewsdataResponse>;
   countCrypto(params?: EndpointParams): EndpointResult;
+  /**
+   * List available news sources. GET /2/sources
+   * Single-page endpoint: scroll and paginate are not supported and reject
+   * with NewsdataValidationError.
+   */
   sources(params?: EndpointParams): Promise<NewsdataResponse>;
 
   /**
    * Register a real-time WebSocket query. POST /2/websocket/register
    * The real-time service is v2 only, so this takes the v2 filter names.
+   * scroll and paginate are not supported and reject with
+   * NewsdataValidationError.
    */
   websocketRegister(params?: EndpointParams): Promise<NewsdataResponse>;
   /** List the account's registered real-time queries. GET /2/websocket/fetch */
@@ -155,7 +170,10 @@ export interface WebSocketOptions {
 export class NewsDataApiWebSocket {
   constructor(client: NewsDataApiClient, options?: WebSocketOptions);
 
-  /** Register a real-time query. */
+  /**
+   * Register a real-time query. scroll and paginate are not supported;
+   * setting either rejects with `NewsdataValidationError` before any request.
+   */
   websocketRegister(params?: EndpointParams): Promise<NewsdataResponse>;
   /** List the account's registered real-time queries. */
   websocketFetch(): Promise<NewsdataResponse>;

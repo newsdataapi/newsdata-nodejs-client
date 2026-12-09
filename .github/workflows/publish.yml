@@ -1,14 +1,14 @@
 name: Publish to npm
 
 # Publishes to npm when a GitHub Release is published. Create a release whose
-# tag matches the version in package.json (e.g. tag "0.0.1").
+# tag is exactly the version in package.json, with no "v" prefix (tag "X.Y.Z").
 on:
   release:
     types: [published]
 
-# One publish per ref at a time. GitHub can deliver a tag push more than once;
-# without this, two runs race and the registry rejects the loser as a duplicate
-# coordinate (seen on the v0.2.0 Maven Central release).
+# One publish per ref at a time, so two runs for the same release never
+# overlap; if both published, npm would reject the second as a duplicate
+# version.
 concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false

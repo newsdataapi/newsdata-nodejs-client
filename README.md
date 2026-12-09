@@ -14,12 +14,12 @@
 </div>
 
 Official Node.js client for the [Newsdata.io](https://newsdata.io) News API. It
-wraps every endpoint (`latest`, `archive`, `sources`, `crypto`, `market`,
-`count`, `crypto/count`, `market/count`) with client-side parameter validation,
-automatic retries with exponential backoff, scroll/paginate helpers, and a
-typed error hierarchy. It also covers the real-time WebSocket service end to
-end with `NewsDataApiWebSocket`: register, list, and delete queries, and stream
-the matching news as it is published.
+wraps every API v2 endpoint (`news`, `market`, `crypto`, `sources`,
+`count/news`, `count/market`, `count/crypto`), plus the v1 endpoints, with
+client-side parameter validation, automatic retries with exponential backoff,
+scroll/paginate helpers, and a typed error hierarchy. It also covers the
+real-time WebSocket service end to end with `NewsDataApiWebSocket`: register,
+list, and delete queries, and stream the matching news as it is published.
 
 Zero runtime dependencies — uses the built-in `fetch` and `WebSocket`
 (Node 22+).
@@ -38,29 +38,44 @@ import { NewsDataApiClient, NewsdataError } from 'newsdata-nodejs-client';
 const client = new NewsDataApiClient(process.env.NEWSDATA_API_KEY);
 
 try {
-  const res = await client.latestApi({
+  const res = await client.news({
     q: 'bitcoin',
     country: ['us', 'gb'], // string or array of strings
     language: 'en',
   });
   for (const article of res.results) {
-    console.log(article.title, '-', article.link);
+    console.log(article.title, '-', article.url);
   }
 } catch (err) {
   if (err instanceof NewsdataError) console.error(err.message);
+  else throw err;
 }
 ```
 
-CommonJS:
+CommonJS: the package is ESM-only, so load it with a dynamic `import()`.
+CommonJS has no top-level `await`, so do it inside an async function:
 
 ```js
-const { NewsDataApiClient } = await import('newsdata-nodejs-client');
+async function main() {
+  const { NewsDataApiClient } = await import('newsdata-nodejs-client');
+  const client = new NewsDataApiClient(process.env.NEWSDATA_API_KEY);
+  const res = await client.news({ q: 'bitcoin', language: 'en' });
+  console.log(res.total_results);
+}
+
+main().catch(console.error);
 ```
 
 ## Endpoints
 
 The API has two versions. v2 is the current one; the v1 methods keep working
 unchanged.
+
+Each `params` value may be a single value or an array (arrays are sent
+comma-separated). Parameter names are case-insensitive. See the
+[Newsdata.io documentation](https://newsdata.io/documentation) — or the
+[OpenAPI 3.1 spec](https://newsdata.io/openapi.json) — for the full
+parameter reference per endpoint.
 
 ### v2
 
@@ -70,9 +85,9 @@ unchanged.
 | `market(params)` | `/2/market` | Market / financial news |
 | `crypto(params)` | `/2/crypto` | Cryptocurrency news |
 | `sources(params)` | `/2/sources` | Available sources (single page) |
-| `countNews(params)` | `/2/count/news` | Aggregate news counts |
-| `countMarket(params)` | `/2/count/market` | Aggregate market counts |
-| `countCrypto(params)` | `/2/count/crypto` | Aggregate crypto counts |
+| `countNews(params)` | `/2/count/news` | News counts per time interval; overall count in `total_results` |
+| `countMarket(params)` | `/2/count/market` | Market counts per time interval; overall count in `total_results` |
+| `countCrypto(params)` | `/2/count/crypto` | Crypto counts per time interval; overall count in `total_results` |
 | `websocketRegister(params)` | `/2/websocket/register` | Register a real-time query |
 | `websocketFetch()` | `/2/websocket/fetch` | List registered queries |
 | `websocketDelete(id)` | `/2/websocket/delete` | Delete a registered query |
@@ -90,7 +105,8 @@ filters into two:
 | `removeduplicate`, `excludefield` | `remove_duplicate`, `exclude_field` |
 
 `coin` and `market_id` keep their names. v2 also accepts `rawQuery` on every
-endpoint, `sources` included.
+endpoint that takes filters (`sources` and `websocketRegister` included);
+`websocketFetch()` and `websocketDelete(id)` take none.
 
 v2 responses carry `total_results` and `next_page` where v1 carries
 `totalResults` and `nextPage`; `scroll` merges under whichever pair the
@@ -112,44 +128,46 @@ There is no `/2/archive` — `news()` covers historical news through
 
 | Method | Endpoint | Notes |
 |--------|----------|-------|
-| `latestApi(params)` | `/1/latest` | Real-time news |
+| `latestApi(params)` | `/1/latest` | Latest news |
 | `archiveApi(params)` | `/1/archive` | Historical news |
 | `sourcesApi(params)` | `/1/sources` | Available sources (single page) |
 | `cryptoApi(params)` | `/1/crypto` | Cryptocurrency news |
 | `marketApi(params)` | `/1/market` | Market / financial news |
-| `countApi(params)` | `/1/count` | Aggregate counts (requires `from_date`, `to_date`) |
-| `cryptoCountApi(params)` | `/1/crypto/count` | Aggregate crypto counts (requires dates) |
-| `marketCountApi(params)` | `/1/market/count` | Aggregate market counts (requires dates) |
+| `countApi(params)` | `/1/count` | News counts: one total, or one per time interval with `interval` (requires `from_date`, `to_date`) |
+| `cryptoCountApi(params)` | `/1/crypto/count` | Crypto counts: one total, or one per time interval with `interval` (requires dates) |
+| `marketCountApi(params)` | `/1/market/count` | Market counts: one total, or one per time interval with `interval` (requires dates) |
 
 The real-time service is v2 only — there are no v1 WebSocket methods.
 
-Each `params` value may be a single value or an array (arrays are sent
-comma-separated). Parameter names are case-insensitive. See the
-[Newsdata.io documentation](https://newsdata.io/documentation) — or the
-[OpenAPI 3.1 spec](https://newsdata.io/openapi.json) — for the full
-parameter reference per endpoint.
-
 ## Pagination
 
-Endpoint methods return a `Promise` by default. Two opt-in modes:
+Endpoint methods return a `Promise` by default. The news and count methods take
+two opt-in modes; `sources()`, `sourcesApi()` and `websocketRegister()` return
+a single response and reject both:
 
 ```js
-// scroll: follow nextPage cursors, resolve to one merged response.
-const merged = await client.latestApi({ q: 'news', scroll: true, maxResult: 200 });
+// scroll: follow next_page cursors, resolve to one merged response.
+const merged = await client.news({ q: 'news', scroll: true, maxResult: 200 });
 
 // paginate: async generator, one response per page.
-for await (const page of client.latestApi({ q: 'news', paginate: true, maxPages: 5 })) {
-  process(page.results);
+for await (const page of client.news({ q: 'news', paginate: true, maxPages: 5 })) {
+  console.log(page.results.length, 'articles');
 }
 ```
 
-`scroll` and `paginate` are mutually exclusive. With `paginate: true` the method
-returns an `AsyncGenerator`; otherwise it returns a `Promise`.
+`scroll` and `paginate` are mutually exclusive. With `paginate: true` a news or
+count method returns an `AsyncGenerator`; otherwise it returns a `Promise`.
+
+`maxResult` caps the merged `results` (articles, or count buckets) and
+`maxPages` the number of pages. A call without one (or with `null`) uses the
+client default; when that is unset or `null` too, there is no cap. Any other
+value that is not a positive whole number is rejected with a
+`NewsdataValidationError` before any request.
 
 ### Raw query
 
 ```js
-await client.latestApi({ rawQuery: 'q=bitcoin&country=us&language=en' });
+await client.news({ rawQuery: 'q=bitcoin&country=us&language=en' });
 ```
 
 `rawQuery` is mutually exclusive with all other parameters and is validated
@@ -248,7 +266,8 @@ All connection options are optional:
 
 ```js
 const ws = new NewsDataApiWebSocket(client, {
-  baseUrl: 'wss://ws.newsdata.io/ws/event', // staging / self-hosted / proxied
+  // Production default; change it only for a staging or self-hosted server.
+  baseUrl: 'wss://ws.newsdata.io/ws/event',
   reconnect: true,          // auto-reconnect on transient drops; default true
   reconnectDelay: 1000,     // ms before the first reconnect (doubles each retry)
   reconnectDelayMax: 30000, // cap on the reconnect delay
@@ -258,8 +277,9 @@ const ws = new NewsDataApiWebSocket(client, {
 ```
 
 > **Node 22+.** Streaming uses the global `WebSocket`, which Node ships from
-> v22. On older runtimes pass your own implementation, e.g.
-> `new NewsDataApiWebSocket(client, { WebSocket: require('ws') })`.
+> v22. To use another implementation, pass it as the `WebSocket` option — for
+> the `ws` package, `import WebSocket from 'ws';` then
+> `new NewsDataApiWebSocket(client, { WebSocket })`.
 >
 > Node's global `WebSocket` does not expose the handshake HTTP status, so a
 > handshake that fails before the connection opens — a proxy answering 401 or
@@ -275,15 +295,21 @@ quota; with `paginate: true` the first iteration throws it — a client method
 never throws synchronously) when:
 
 - a parameter is not accepted by that endpoint;
-- mutually-exclusive parameters are set together — `q`/`qInTitle`/`qInMeta`,
-  `country`/`excludecountry`, `category`/`excludecategory`,
-  `language`/`excludelanguage`, `domain`/`domainurl`/`excludedomain`;
+- mutually-exclusive parameters are set together — `q`/`q_in_title`/`q_in_meta`,
+  `country`/`exclude_country`, `category`/`exclude_category`,
+  `language`/`exclude_language`, `source_url`/`exclude_source_url` (the v1
+  names are grouped the same way, with
+  `domain`/`domainurl`/`excludedomain`/`excludedomainurl` as one group);
 - `size` is outside 1–50;
-- `sentiment_score` is set without `sentiment`;
-- a count endpoint is missing `from_date` or `to_date`.
+- the `maxResult` cap of a `scroll` call or the `maxPages` cap of a `paginate`
+  call is set but not a positive whole number;
+- `sentiment_score` is not a finite number (`NaN` and `Infinity` are
+  rejected) or is set without `sentiment`;
+- a v1 count method (`countApi`, `cryptoCountApi`, `marketCountApi`) is missing
+  `from_date` or `to_date`; on the v2 count methods both are optional.
 
-Booleans (`full_content`, `image`, `video`, `removeduplicate`) are coerced to
-`1` / `0`.
+Booleans (`content`, `image`, `video`, `remove_duplicate`; v1 `full_content`
+and `removeduplicate`) are coerced to `1` / `0`.
 
 ## Error handling
 
@@ -297,7 +323,7 @@ import {
 } from 'newsdata-nodejs-client';
 
 try {
-  await client.latestApi({ q: 'news' });
+  await client.news({ q: 'news' });
 } catch (err) {
   if (err instanceof NewsdataValidationError) {/* err.param */}
   else if (err instanceof NewsdataAuthError) {/* 401 / 403 */}
@@ -344,7 +370,7 @@ const client = new NewsDataApiClient(apiKey, {
 ```
 
 `baseUrl` is the API root **without** a version segment; the default is
-`https://newsdata.io/api` and the client adds `/1/…` or `/2/…` itself. Before
+`https://newsdata.io/api` and the client adds `/2/…` or `/1/…` itself. Before
 0.3.0 it included the version (`https://newsdata.io/api/1/`), so drop the
 trailing `/1/` if you override it.
 
