@@ -6,8 +6,11 @@
 //
 // Articles are matched by a registered query. If NEWSDATA_REGISTRATION_ID is
 // set, that query is streamed directly; otherwise the example registers a demo
-// query (q="pizza") first and prints the resulting registration_id so you can
-// reuse it on the next run — or remove it later with websocketDelete().
+// query first and prints the resulting registration_id so you can reuse it on
+// the next run — or remove it later with websocketDelete(). The demo query is
+// a news query (q="pizza"); set NEWSDATA_WS_TYPE=market for a financial-market
+// query instead (market_id aapl-us-vy and msft-us-vy, which needs market
+// access on your plan). Market articles also carry the tickers they mention.
 
 import {
   NewsDataApiClient,
@@ -22,18 +25,30 @@ if (!apiKey) {
   process.exit(1);
 }
 
+const DEMO_MARKET_IDS = ['aapl-us-vy', 'msft-us-vy']; // Apple and Microsoft listings
+
 const client = new NewsDataApiClient(apiKey);
 const ws = new NewsDataApiWebSocket(client);
 
 /**
- * Register q="pizza" and return its registration_id. Registering an identical
- * query again answers HTTP 409 with the existing id in the response body —
- * reuse it instead of failing.
+ * Register the demo query — a market query when NEWSDATA_WS_TYPE=market,
+ * otherwise q="pizza" — and return its registration_id. Registering an
+ * identical query again answers HTTP 409 with the existing id in the response
+ * body — reuse it instead of failing.
  */
 async function registerDemoQuery() {
   try {
-    const { results } = await ws.websocketRegister({ q: 'pizza' });
-    console.log(`registered demo query q="pizza" -> ${results.registration_id}`);
+    let query;
+    let response;
+    if (process.env.NEWSDATA_WS_TYPE === 'market') {
+      query = `market_id=${DEMO_MARKET_IDS.join(',')}`;
+      response = await ws.websocketRegisterMarket({ market_id: DEMO_MARKET_IDS });
+    } else {
+      query = 'q="pizza"';
+      response = await ws.websocketRegisterNews({ q: 'pizza' });
+    }
+    const { results } = response;
+    console.log(`registered demo query ${query} -> ${results.registration_id}`);
     return results.registration_id;
   } catch (err) {
     if (err instanceof NewsdataApiError && err.statusCode === 409) {
@@ -60,12 +75,17 @@ console.log(`streaming ${registrationId} — Ctrl-C to stop`);
 try {
   for await (const response of ws.stream(registrationId)) {
     for (const article of response.results ?? []) {
-      console.log(`${article.title} - ${article.url}`);
+      // market articles also list the tickers they mention
+      const tickers = Array.isArray(article.ticker) && article.ticker.length
+        ? `[${article.ticker.join(', ')}] `
+        : '';
+      console.log(`${tickers}${article.title} - ${article.url}`);
     }
   }
 } catch (err) {
   // A refusal is never yielded as news: the server's explanation arrives
-  // here, with its code (Unauthorized, ApiLimitExceeded, DeviceLimitExceeded, …).
+  // here, with its code (Unauthorized, ApiLimitExceeded, DeviceLimitExceeded, …),
+  // also when a market query's plan has no market access.
   if (err instanceof NewsdataWebSocketAuthError) {
     console.error(`rejected (${err.code}): ${err.message}`);
     process.exit(1);
