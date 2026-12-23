@@ -88,7 +88,9 @@ parameter reference per endpoint.
 | `countNews(params)` | `/2/count/news` | News counts per time interval; overall count in `total_results` |
 | `countMarket(params)` | `/2/count/market` | Market counts per time interval; overall count in `total_results` |
 | `countCrypto(params)` | `/2/count/crypto` | Crypto counts per time interval; overall count in `total_results` |
-| `websocketRegister(params)` | `/2/websocket/register` | Register a real-time query |
+| `websocketRegisterNews(params)` | `/2/websocket/register/news` | Register a real-time news query |
+| `websocketRegisterMarket(params)` | `/2/websocket/register/market` | Register a real-time market news query (needs market access) |
+| `websocketRegister(params)` | `/2/websocket/register/news` | Deprecated: use `websocketRegisterNews` (or `websocketRegisterMarket` for market news) |
 | `websocketFetch()` | `/2/websocket/fetch` | List registered queries |
 | `websocketDelete(id)` | `/2/websocket/delete` | Delete a registered query |
 
@@ -105,7 +107,8 @@ filters into two:
 | `removeduplicate`, `excludefield` | `remove_duplicate`, `exclude_field` |
 
 `coin` and `market_id` keep their names. v2 also accepts `rawQuery` on every
-endpoint that takes filters (`sources` and `websocketRegister` included);
+endpoint that takes filters (`sources`, `websocketRegisterNews` and
+`websocketRegisterMarket` included);
 `websocketFetch()` and `websocketDelete(id)` take none.
 
 v2 responses carry `total_results` and `next_page` where v1 carries
@@ -142,8 +145,8 @@ The real-time service is v2 only — there are no v1 WebSocket methods.
 ## Pagination
 
 Endpoint methods return a `Promise` by default. The news and count methods take
-two opt-in modes; `sources()`, `sourcesApi()` and `websocketRegister()` return
-a single response and reject both:
+two opt-in modes; `sources()`, `sourcesApi()`, `websocketRegisterNews()` and
+`websocketRegisterMarket()` return a single response and reject both:
 
 ```js
 // scroll: follow next_page cursors, resolve to one merged response.
@@ -185,30 +188,51 @@ import { NewsDataApiClient, NewsDataApiWebSocket } from 'newsdata-nodejs-client'
 const client = new NewsDataApiClient('YOUR_API_KEY');
 const ws = new NewsDataApiWebSocket(client);
 
-const { results } = await ws.websocketRegister({ q: 'bitcoin', language: 'en' });
+const { results } = await ws.websocketRegisterNews({ q: 'bitcoin', language: 'en' });
 const registrationId = results.registration_id;
 ```
 
-`websocketRegister` takes the same filter parameters as `news()`, under the
+`websocketRegisterNews` takes the same filter parameters as `news()`, under the
 same names (`q`, `q_in_title`, `country`, `exclude_country`, `source_url`,
 `content`, `exclude_field`, `timezone`, …) — the date, paging and sorting
-filters, `id` and `url` don't apply to a standing query. Registering an
-identical query twice rejects with a `NewsdataApiError` whose `statusCode` is
-409; the existing id is at `err.responseBody.results.registration_id`.
+filters, `id` and `url` don't apply to a standing query.
+
+For financial-market news, `websocketRegisterMarket` takes the filters of
+`market()` the same way — `market_id` included (listing ids such as
+`aapl-us-vy`); `category`, `exclude_category` and `region` are not accepted and
+reject with a `NewsdataValidationError` before any request. It needs market
+access on your plan; without it the server answers 403, which rejects with a
+`NewsdataAuthError`:
+
+```js
+const { results } = await ws.websocketRegisterMarket({ market_id: ['aapl-us-vy', 'msft-us-vy'] });
+```
+
+The original `websocketRegister` still registers a news query exactly as
+`websocketRegisterNews` does, but it is deprecated: the first call in a process
+emits a `DeprecationWarning` (code `NEWSDATA_WEBSOCKET_REGISTER`), and it will
+be removed in a future release.
+
+Registering an identical query twice rejects with a `NewsdataApiError` whose
+`statusCode` is 409; the existing id is at
+`err.responseBody.results.registration_id`.
 
 `websocketFetch()` lists every registered query: `results` is an array with one
-entry per query, carrying its `registration_id`, the filters it was registered
-with (`query`), how many devices are streaming it now (`active_clients`) and
-when one last connected (`last_used`, UTC). `websocketDelete(id)` removes one.
+entry per query, carrying its `registration_id`, its `stream_type` (`news` or
+`market`), the filters it was registered with (`query`), how many devices are
+streaming it now (`active_clients`) and when one last connected (`last_used`,
+UTC). `websocketDelete(id)` removes one.
 Once every registration the plan allows is in use, registering another rejects
 with a 429 `NewsdataRateLimitError` carrying the code
 `RegistrationLimitExceeded`; it is not retried, since only deleting a
 registration frees a slot.
 
 Then stream. Each response has `status`, `total_results` and `results` keys, and
-its articles carry the same v2 layout as `news()` results (`id`, `url`,
-`published_at`, …, with related fields grouped under `media`, `source` and
-`ai`); the registration's `exclude_field` and `timezone` apply to them:
+its articles carry the same v2 layout as `news()` results — or as `market()`
+results for a market registration, with `market_id` and `ticker` and no
+`category` or `ai.region` (`id`, `url`, `published_at`, …, with related fields
+grouped under `media`, `source` and `ai`); the registration's `exclude_field`
+and `timezone` apply to them:
 
 ```js
 for await (const response of ws.stream(registrationId)) {
@@ -226,7 +250,8 @@ Transient drops (network errors, server restarts, abnormal closes) are
 reconnected automatically with a capped exponential backoff. Pass
 `reconnect: false` to stop on the first disconnect instead. A permanent
 rejection — bad API key or unknown
-`registration_id`, exhausted API credits, or too many simultaneous devices — throws
+`registration_id`, missing market access (for a market registration),
+exhausted API credits, or too many simultaneous devices — throws
 `NewsdataWebSocketAuthError` and is **not** retried.
 
 When it refuses a connection, the server accepts the handshake, sends one error
@@ -234,8 +259,9 @@ response — `{"status":"error","results":{"message":"…","code":"…"}}` — a
 closes. The stream never yields that response: it becomes the thrown error,
 whose `message` is the server's explanation, `code` its error code and
 `responseBody` the whole response. Close code **1008** is permanent; its reason
-is the bare code: `Unauthorized` or `InvalidRequest` (bad key or unknown
-`registration_id`), `ApiLimitExceeded` or `ApiKeyLimitExceeded` (credits used
+is the bare code: `Unauthorized` or `InvalidRequest` (bad key, unknown
+`registration_id`, or no market access for a market registration),
+`ApiLimitExceeded` or `ApiKeyLimitExceeded` (credits used
 up), `DeviceLimitExceeded` (more than 5 devices on one `registration_id`).
 Every other close code — `1011` (server error) and `1013` (the client read too
 slowly) included — is transient and reconnects; with `reconnect: false` it
